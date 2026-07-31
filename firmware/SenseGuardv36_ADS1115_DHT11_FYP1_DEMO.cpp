@@ -4604,6 +4604,7 @@ void setup() {
     
     dataMutex = xSemaphoreCreateMutex(); timeMutex = xSemaphoreCreateMutex(); fsMutex = xSemaphoreCreateMutex(); wifiStateMutex = xSemaphoreCreateMutex(); serialMutex = xSemaphoreCreateMutex(); firebaseMutex = xSemaphoreCreateMutex();
     logEventQueue = xQueueCreate(40, sizeof(CloudLogEvent));
+    flashLogQueue = xQueueCreate(24, sizeof(CloudLogEvent));
     
     if (dataMutex == NULL) safePrintf("ERROR: dataMutex creation failed\n");
     if (timeMutex == NULL) safePrintf("ERROR: timeMutex creation failed\n");
@@ -4612,6 +4613,7 @@ void setup() {
     if (serialMutex == NULL) Serial.println("ERROR: serialMutex creation failed");
     if (firebaseMutex == NULL) safePrintf("ERROR: firebaseMutex creation failed\n");
     if (logEventQueue == NULL) safePrintf("ERROR: logEventQueue creation failed\n");
+    if (flashLogQueue == NULL) safePrintf("ERROR: flashLogQueue creation failed\n");
 
     setupWiFiEventHandlers();
 
