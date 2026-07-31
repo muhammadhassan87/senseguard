@@ -118,10 +118,19 @@ const bool RESET_ACTIVE_LOW = true;
 #define ADS1115_MQ_MAX_INPUT_MV 5000L        // 5V MQ rail == top of legacy scale
 // Raw code produced by a 5.0V MQ output: 5000 / 6144 * 32768 = 26667.
 #define ADS1115_RAW_AT_FULL_SCALE ((ADS1115_MQ_MAX_INPUT_MV * ADS1115_CODES_AT_FULL_SCALE) / ADS1115_FULL_SCALE_MV)
-#define ADS1115_DATA_RATE_SETTING RATE_ADS1115_128SPS
-#define ADS1115_DATA_RATE_SPS 128
-// One 128SPS conversion needs ~7.8ms. Allow generous headroom, but ALWAYS bound
-// the wait: the Adafruit library's blocking helper can spin forever on a bad bus.
+// 250SPS (4ms/conversion) instead of 128SPS (7.8ms). MQ sensors are far slower
+// than either rate, but the faster conversion halves the time the safety loop
+// spends inside I2C: 10 conversions per acquisition cost ~60ms instead of ~110ms.
+#define ADS1115_DATA_RATE_SETTING RATE_ADS1115_250SPS
+#define ADS1115_DATA_RATE_SPS 250
+// The ADS1115 config-register OS bit still reads "not busy" for a short moment
+// after a single-shot conversion is triggered. Polling conversionComplete()
+// immediately can therefore return TRUE while the conversion register still
+// holds the PREVIOUS channel's result, silently cross-contaminating A0 with A1.
+// Always wait at least one full conversion period before the first poll.
+#define ADS1115_MIN_CONVERSION_WAIT_MS ((1000UL / ADS1115_DATA_RATE_SPS) + 2UL)
+// Bound the total wait: the Adafruit library's blocking helper can spin forever
+// on a bad bus, which is what previously hung the safety task.
 #define ADS1115_CONVERSION_TIMEOUT_MS 20UL
 #define ADS1115_MAX_CONSECUTIVE_FAILURES 5
 #define ADS1115_RECOVERY_MIN_BACKOFF_MS 2000UL
@@ -209,6 +218,12 @@ volatile bool commandAckDirty = false;
 
 struct CloudLogEvent { char type[16]; char message[64]; char severity[16]; };
 QueueHandle_t logEventQueue = NULL;
+// Flash (LittleFS) event logging is deferred to the cloud/service task. Writing
+// the event log inline from uploadEvent() put a blocking LittleFS open/append/
+// close - and occasionally a flash erase - directly inside the safety decision
+// path, several times per alarm transition.
+QueueHandle_t flashLogQueue = NULL;
+volatile uint32_t droppedFlashLogCount = 0;
 volatile bool pendingLogEventValid = false;
 volatile uint8_t pendingLogEventPriority = 0;
 CloudLogEvent pendingLogEvent = {};
@@ -253,6 +268,9 @@ uint8_t connectivityScore = 0, sensorHealthPct = 100;
 uint32_t alarmStartTime = 0, lastRecoveryDurationMs = 0, testAlarmStartTime = 0;
 bool testAlarmActive = false;
 int mq2Noise = 0, mq5Noise = 0;
+// Clean-air noise estimate. Only updated while the readings are calm, and it is
+// the ONLY noise figure allowed to size the gas detection margin/hysteresis.
+int mq2StableNoise = 10, mq5StableNoise = 10;
 uint8_t mq2DegradedStreak = 0, mq5DegradedStreak = 0;
 uint32_t flameActiveStart = 0;
 
@@ -515,9 +533,31 @@ bool equalsIgnoreCaseSafe(const char* a, const char* b) {
     return *a == '\0' && *b == '\0';
 }
 
+// Single-ended MUX field values, declared locally instead of relying on the
+// library's MUX_BY_CHANNEL. That symbol only became visible in the public header
+// in Adafruit_ADS1X15 2.4.0; older installs fail to compile against it. The
+// ADS1X15_REG_CONFIG_MUX_SINGLE_* macros exist in every 2.x release.
+static const uint16_t SENSEGUARD_MUX_BY_CHANNEL[4] = {
+    ADS1X15_REG_CONFIG_MUX_SINGLE_0,
+    ADS1X15_REG_CONFIG_MUX_SINGLE_1,
+    ADS1X15_REG_CONFIG_MUX_SINGLE_2,
+    ADS1X15_REG_CONFIG_MUX_SINGLE_3
+};
+
+// Actual commanded relay states. Telemetry MUST report what the outputs were
+// really driven to, not a value re-derived from alarm flags: the two disagreed
+// in PRE_ALARM and dry-run, so the dashboard could show "valve open" while the
+// relay was closed (and vice versa).
+bool valveRelayEnergized = false, fanRelayEnergized = false;
+
 void setRelayPin(uint8_t pin, bool energized) {
-    if (ctrlFlags.dryRunEnabled) return;
+    // Dry-run must never leave a relay energized. The previous version returned
+    // early, which froze the relays in whatever state they were already in, so a
+    // cloud-settable flag could hold the gas valve OPEN through a real hazard.
+    if (ctrlFlags.dryRunEnabled && energized) energized = false;
     digitalWrite(pin, (RELAY_ACTIVE_LOW ? (energized ? LOW : HIGH) : (energized ? HIGH : LOW)));
+    if (pin == VALVE_RELAY_PIN) valveRelayEnergized = energized;
+    else if (pin == FAN_RELAY_PIN) fanRelayEnergized = energized;
 }
 
 
@@ -639,14 +679,17 @@ bool ensureAds1115Ready() {
 // spin forever on a degraded level-shifted bus and hang the safety task.
 bool ads1115ReadCodeBounded(uint8_t channel, int16_t& outCode) {
     if (!ensureAds1115Ready()) return false;
-    ads1115.startADCReading(MUX_BY_CHANNEL[channel & 0x03], false);
+    ads1115.startADCReading(SENSEGUARD_MUX_BY_CHANNEL[channel & 0x03], false);
     uint32_t startMs = millis();
     bool done = false;
+    // Mandatory settling wait: never trust the OS bit before one conversion
+    // period has elapsed, or a stale result from the other channel can be read.
+    vTaskDelay(pdMS_TO_TICKS(ADS1115_MIN_CONVERSION_WAIT_MS));
     while ((millis() - startMs) <= ADS1115_CONVERSION_TIMEOUT_MS) {
         if (ads1115.conversionComplete()) { done = true; break; }
         // Yield instead of busy-spinning so the idle task and any equal-priority
         // work still run while a conversion completes.
-        vTaskDelay(1);
+        vTaskDelay(pdMS_TO_TICKS(1));
     }
     if (!done) {
         markAds1115Failure("conversion timeout on I2C bus");
@@ -1069,8 +1112,13 @@ int dynamicHysteresisFor(int margin) {
 
 void computeDynamicDetectionParameters() {
     int base2 = mq2Baseline, base5 = mq5Baseline;
-    int margin2 = customMq2Threshold ? max(CONFIG_THRESHOLD_MIN_ABOVE_BASELINE, mq2Threshold - base2) : dynamicMarginFor(base2, mq2Noise, MQ2_MIN_DYNAMIC_MARGIN);
-    int margin5 = customMq5Threshold ? max(CONFIG_THRESHOLD_MIN_ABOVE_BASELINE, mq5Threshold - base5) : dynamicMarginFor(base5, mq5Noise, MQ5_MIN_DYNAMIC_MARGIN);
+    // Use the CLEAN-AIR noise estimate, never the instantaneous window spread.
+    // mq2Noise/mq5Noise are the peak-to-peak of the last 12 samples, so a genuine
+    // fast gas rise inflated them, dynamicMarginFor() multiplied that by 6, and the
+    // alarm threshold ran away upward ahead of the rising reading - the detector
+    // suppressed exactly the event it exists to catch.
+    int margin2 = customMq2Threshold ? max(CONFIG_THRESHOLD_MIN_ABOVE_BASELINE, mq2Threshold - base2) : dynamicMarginFor(base2, mq2StableNoise, MQ2_MIN_DYNAMIC_MARGIN);
+    int margin5 = customMq5Threshold ? max(CONFIG_THRESHOLD_MIN_ABOVE_BASELINE, mq5Threshold - base5) : dynamicMarginFor(base5, mq5StableNoise, MQ5_MIN_DYNAMIC_MARGIN);
     mq2DynamicMargin = margin2; mq5DynamicMargin = margin5;
     mq2DynamicHysteresis = dynamicHysteresisFor(margin2); mq5DynamicHysteresis = dynamicHysteresisFor(margin5);
     if (!customMq2Threshold) mq2Threshold = constrain(base2 + margin2, CONFIG_THRESHOLD_MIN, CONFIG_THRESHOLD_MAX);
@@ -1150,6 +1198,15 @@ void updateCleanAirBaselineLearning(int mq2Value, int mq5Value, bool hazardPrese
     if (!stableAir) { cleanAirStableStartMs = 0; return; }
     if (cleanAirStableStartMs == 0) cleanAirStableStartMs = millis();
     if (millis() - cleanAirStableStartMs >= 300000UL) { // 5 minutes in demo; production can use 30 minutes.
+        // Apply the 0.5% drift step at most once per minute. Previously this ran on
+        // EVERY loop iteration (~7Hz), giving an effective time constant of ~30s
+        // instead of hours: the "slow drift compensation" became an aggressive
+        // tracker that could learn a real slow gas accumulation into the baseline
+        // and cancel the slow-leak warning it is supposed to trigger.
+        static uint32_t lastBaselineLearnMs = 0;
+        uint32_t nowLearnMs = millis();
+        if (lastBaselineLearnMs != 0 && nowLearnMs - lastBaselineLearnMs < 60000UL) return;
+        lastBaselineLearnMs = nowLearnMs;
         if (!customMq2Baseline) mq2Baseline = (mq2Baseline * 995 + mq2Value * 5) / 1000;
         if (!customMq5Baseline) mq5Baseline = (mq5Baseline * 995 + mq5Value * 5) / 1000;
         mq2BaselineDrift = mq2Baseline - mq2AutoBaseline;
@@ -1163,9 +1220,18 @@ bool runBootSelfTest() {
     bool ok = true;
     if (!littleFSReady) ok = false;
     if (!ads1115Ready) ok = false;
-    int mq2 = readMq2Raw();
-    int mq5 = readMq5Raw();
-    if (mq2 < 5 || mq2 > 4090 || mq5 < 5 || mq5 > 4090) ok = false;
+    // Take a real acquisition first. The previous version read the cached sample
+    // buffers before ANY conversion had run, so readMq2Raw()/readMq5Raw() always
+    // returned 0, the range check always failed, and every single boot reported
+    // "self-test WARN" plus a spurious issueCount increment.
+    if (ads1115Ready) sampleMqChannels();
+    if (!mqLatestValid[0] || !mqLatestValid[1]) {
+        ok = false;
+    } else {
+        int mq2 = readMq2Raw();
+        int mq5 = readMq5Raw();
+        if (mq2 < 5 || mq2 > 4090 || mq5 < 5 || mq5 > 4090) ok = false;
+    }
     if (!ok) {
         copyStringToBuffer(lastIssue, "Boot self-test found sensor/storage issue");
         copyStringToBuffer(recommendedAction, "Check MQ wiring, sensor power, and LittleFS status.");
@@ -2292,12 +2358,14 @@ void uploadEvent(const char* type, const char* message, const char* severity) {
         xSemaphoreGive(dataMutex);
     }
     if (isDuplicate) return;
-    writePersistentLog(type, message, severity);
 
     CloudLogEvent ev;
     strncpy(ev.type, type, sizeof(ev.type)-1); ev.type[sizeof(ev.type)-1]='\0';
     strncpy(ev.message, message, sizeof(ev.message)-1); ev.message[sizeof(ev.message)-1]='\0';
     strncpy(ev.severity, severity, sizeof(ev.severity)-1); ev.severity[sizeof(ev.severity)-1]='\0';
+
+    // Hand the flash write to the service task instead of blocking here.
+    if (flashLogQueue != NULL && xQueueSend(flashLogQueue, &ev, 0) != pdTRUE) droppedFlashLogCount++;
 
     if (xQueueSend(logEventQueue, &ev, 0) == pdTRUE) return;
     uint8_t priority = logSeverityPriority(severity);
@@ -2389,6 +2457,9 @@ bool applyCalibrationResults(int autoMq2Baseline, int autoMq5Baseline, const cha
             if (!customMq5Baseline) mq5Baseline = autoMq5Baseline;
             // Dynamic demo-safe thresholds: still fast enough for FYP1 showcase, but smarter than a fixed +350 margin.
             mq2Noise = max(mq2Noise, 10); mq5Noise = max(mq5Noise, 10);
+            // Seed the clean-air noise estimate from the calibration window, since
+            // calibration ran in verified clean air.
+            mq2StableNoise = constrain(mq2Noise, 5, 200); mq5StableNoise = constrain(mq5Noise, 5, 200);
             computeDynamicDetectionParameters();
 
             sensorMaintenanceNeeded = (mq2Baseline > 1200 || mq5Baseline > 1200);
@@ -2430,6 +2501,7 @@ bool applyCalibrationResults(int autoMq2Baseline, int autoMq5Baseline, const cha
         if (!customMq5Baseline) mq5Baseline = autoMq5Baseline;
         if (mq2Noise < 10) mq2Noise = 10;
         if (mq5Noise < 10) mq5Noise = 10;
+        mq2StableNoise = constrain(mq2Noise, 5, 200); mq5StableNoise = constrain(mq5Noise, 5, 200);
         computeDynamicDetectionParameters();
         lastCalibrationEpoch = (uint32_t)getCurrentEpoch();
         systemCalibrated = true;
@@ -2940,6 +3012,22 @@ void updateDecisionAndState(int mq2Value, int mq5Value, bool flameDetected, bool
 
     mq2EMA = (mq2Value * 0.05) + (mq2EMA * 0.95); mq5EMA = (mq5Value * 0.05) + (mq5EMA * 0.95);
 
+    // Refresh the clean-air noise estimate only while the unit is genuinely calm:
+    // no latch active, no fault, both windows full, and the current reading sitting
+    // below the previously computed alarm threshold. This is what keeps the
+    // detection margin from being widened by the gas transient itself.
+    bool calmForNoiseLearning = !alarmLatched && !sensorFaultLatched && !preAlarmActive && !hardFault && !flameDetected
+                             && mq2Window.count >= ANALOG_WINDOW_SIZE && mq5Window.count >= ANALOG_WINDOW_SIZE
+                             && mq2Value < loc_mq2Threshold && mq5Value < loc_mq5Threshold;
+    if (calmForNoiseLearning) {
+        mq2StableNoise = (mq2StableNoise * 7 + mq2Noise) / 8;
+        mq5StableNoise = (mq5StableNoise * 7 + mq5Noise) / 8;
+        if (mq2StableNoise < 5) mq2StableNoise = 5;
+        if (mq5StableNoise < 5) mq5StableNoise = 5;
+        if (mq2StableNoise > 200) mq2StableNoise = 200;
+        if (mq5StableNoise > 200) mq5StableNoise = 200;
+    }
+
     computeDynamicDetectionParameters();
     loc_mq2Threshold = mq2Threshold; loc_mq5Threshold = mq5Threshold;
     int mq2Margin = max(1, mq2DynamicMargin);
@@ -2969,16 +3057,21 @@ void updateDecisionAndState(int mq2Value, int mq5Value, bool flameDetected, bool
     else { gasTimingActive = false; gasDetectStart = 0; }
 
     static uint32_t flameConfirmStartMs = 0, flameClearStartMs = 0;
-    bool flameConfirmed = false;
+    // flameConfirmed must PERSIST across brief sensor dropouts. The previous code
+    // recomputed it as a local starting at false, so the whole FLAME_RELEASE_MS
+    // branch was dead: `flameConfirmed = false` assigned false to false. A flame
+    // flicker of one loop iteration instantly de-asserted the confirmed flame.
+    static bool flameConfirmedHeld = false;
     if (flameDetected) {
         flameClearStartMs = 0;
         if (flameConfirmStartMs == 0) flameConfirmStartMs = millis();
-        flameConfirmed = (millis() - flameConfirmStartMs >= FLAME_CONFIRM_MS);
+        if (millis() - flameConfirmStartMs >= FLAME_CONFIRM_MS) flameConfirmedHeld = true;
     } else {
         flameConfirmStartMs = 0;
         if (flameClearStartMs == 0) flameClearStartMs = millis();
-        if (millis() - flameClearStartMs >= FLAME_RELEASE_MS) flameConfirmed = false;
+        if (millis() - flameClearStartMs >= FLAME_RELEASE_MS) flameConfirmedHeld = false;
     }
+    bool flameConfirmed = flameConfirmedHeld;
     if (flameConfirmed) flameLatched = true;
     bool hazardConfirmedNow = flameConfirmed || gasConfirmedNow; bool hazardPresentNow = flameDetected || flameConfirmed || gasRaw;
     time_t nowEpoch = getCurrentEpoch(); uint32_t validEpoch = (timeSynced && nowEpoch >= 1700000000) ? nowEpoch : 0;
@@ -3148,6 +3241,14 @@ void updateDecisionAndState(int mq2Value, int mq5Value, bool flameDetected, bool
 
     if (alertActive) {
         if (alarmLatched || sensorFaultLatched) { if (alarmSilenced) applySilencedAlarmState(); else applyAlarmState(loc_blinkIntervalMs); }
+        else if (preAlarmActive) {
+            // PRE_ALARM previously drove NO relay at all: the outputs kept whatever
+            // state they had, while telemetry still reported the valve as open.
+            // Gas is rising, so close the valve and ventilate.
+            setRelayPin(VALVE_RELAY_PIN, false);
+            setRelayPin(FAN_RELAY_PIN, true);
+            if (millis() - lastBlinkTime >= loc_blinkIntervalMs * 2) { lastBlinkTime = millis(); alarmLedState = !alarmLedState; digitalWrite(ALARM_LED_PIN, alarmLedState ? HIGH : LOW); }
+        }
         updateBuzzerPattern(true, sensorFaultLatched, preAlarmActive, loc_buzzerMode, loc_buzzerEnabled, loc_ctrlFlags.muteNonCriticalAlerts);
     } else if (testAlarmActive) {
         if (millis() - lastBlinkTime >= 200) { lastBlinkTime = millis(); alarmLedState = !alarmLedState; digitalWrite(ALARM_LED_PIN, alarmLedState ? HIGH : LOW); }
@@ -3183,7 +3284,10 @@ void updateDecisionAndState(int mq2Value, int mq5Value, bool flameDetected, bool
     }
     portENTER_CRITICAL(&liveTelemetryMux);
     liveTelemetry.mq2 = mq2Value; liveTelemetry.mq5 = mq5Value; liveTelemetry.flame = flameConfirmed; liveTelemetry.alarm = protectiveActive; liveTelemetry.sensorFault = sensorFaultActive;
-    liveTelemetry.fan = protectiveActive && (!flameLatched || fanOnFlame); liveTelemetry.valve = !protectiveActive; liveTelemetry.alarmLatched = alarmLatched;
+    // Report the relays as they were actually commanded, not a re-derivation from
+    // the alarm flags. The old expressions disagreed with reality in PRE_ALARM,
+    // dry-run, and while uncalibrated with the valve held closed.
+    liveTelemetry.fan = fanRelayEnergized; liveTelemetry.valve = valveRelayEnergized; liveTelemetry.alarmLatched = alarmLatched;
     liveTelemetry.alarmSilenced = alarmSilenced; liveTelemetry.resetAcknowledged = resetAcknowledged; liveTelemetry.safeStable = safeStable; liveTelemetry.mq2Health = mq2Health; liveTelemetry.mq5Health = mq5Health;
     liveTelemetry.flameHealth = flameHealth; liveTelemetry.faultMask = faultMask; liveTelemetry.decisionCode = decisionCode; liveTelemetry.hazardConfidence = hazardConfidence; liveTelemetry.mq2RoR = mq2RoR;
     liveTelemetry.mq5RoR = mq5RoR; liveTelemetry.mq2EMA = mq2EMA; liveTelemetry.mq5EMA = mq5EMA; liveTelemetry.mq2Noise = mq2Noise; liveTelemetry.mq5Noise = mq5Noise; liveTelemetry.sampleMillis = millis(); liveTelemetry.gasLatched = gasLatched; liveTelemetry.flameLatched = flameLatched; liveTelemetry.sensorFaultLatched = sensorFaultLatched;
@@ -4513,10 +4617,21 @@ void setup() {
 
     strncpy(lastResetReason, getResetReasonString(reason), sizeof(lastResetReason) - 1); lastResetReason[sizeof(lastResetReason) - 1] = '\0';
     
-    analogReadResolution(12); analogSetPinAttenuation(MQ2_PIN, ADC_11db); analogSetPinAttenuation(MQ5_PIN, ADC_11db);
+    // Park the relay outputs de-energized BEFORE enabling them as outputs.
+    // With RELAY_ACTIVE_LOW the ESP32's default LOW output level means ENERGIZED,
+    // so calling pinMode(OUTPUT) first drove the gas valve OPEN for the whole
+    // remaining boot (LittleFS mount, self-test, preference load) on every reset.
+    const int relayIdleLevel = RELAY_ACTIVE_LOW ? HIGH : LOW;
+    digitalWrite(VALVE_RELAY_PIN, relayIdleLevel); digitalWrite(FAN_RELAY_PIN, relayIdleLevel);
+    pinMode(VALVE_RELAY_PIN, OUTPUT); pinMode(FAN_RELAY_PIN, OUTPUT);
+    digitalWrite(VALVE_RELAY_PIN, relayIdleLevel); digitalWrite(FAN_RELAY_PIN, relayIdleLevel);
+    valveRelayEnergized = false; fanRelayEnergized = false;
+
+    // GPIO34/35 are intentionally unused in the v36 ADS1115 profile; the internal
+    // ADC is never read, so no resolution/attenuation setup is required for them.
     initOptionalI2CExpansion();
-    pinMode(MQ2_PIN, INPUT); pinMode(MQ5_PIN, INPUT); pinMode(FLAME_PIN, INPUT_PULLUP); pinMode(RESET_PIN, INPUT_PULLUP);
-    pinMode(VALVE_RELAY_PIN, OUTPUT); pinMode(FAN_RELAY_PIN, OUTPUT); pinMode(BUZZER_PIN, OUTPUT); pinMode(ALARM_LED_PIN, OUTPUT);
+    pinMode(FLAME_PIN, INPUT_PULLUP); pinMode(RESET_PIN, INPUT_PULLUP);
+    pinMode(BUZZER_PIN, OUTPUT); pinMode(ALARM_LED_PIN, OUTPUT);
 
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
     if (!ledcAttach(BUZZER_PIN, 2000, BUZZER_RESOLUTION)) safePrintf("Buzzer LEDC attach failed\n");
